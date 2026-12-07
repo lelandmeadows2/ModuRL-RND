@@ -25,16 +25,19 @@ const NORMALIZATION_EPSILON: f64 = 1e-8;
 /// Converts a native observation tensor (`Float` or `Int`, such as Atari `U8` frames) into a
 /// detached `Float` tensor for RND normalization and target/predictor evaluation.
 pub trait IntoRndFloatTensor<const O: usize>: Basic {
+    /// Converts a rank-`O` batched observation tensor `[num_envs, ...observation_shape]` into a detached `Float` tensor.
     fn into_rnd_float(tensor: Tensor<O, Self>) -> Tensor<O, Float>;
 }
 
 impl<const O: usize> IntoRndFloatTensor<O> for Float {
+    /// Detaches a rank-`O` `Float` observation batch `[num_envs, ...observation_shape]`.
     fn into_rnd_float(tensor: Tensor<O, Float>) -> Tensor<O, Float> {
         tensor.without_autodiff()
     }
 }
 
 impl<const O: usize> IntoRndFloatTensor<O> for Int {
+    /// Casts a rank-`O` `Int` observation batch `[num_envs, ...observation_shape]` to detached `F32`.
     fn into_rnd_float(tensor: Tensor<O, Int>) -> Tensor<O, Float> {
         tensor.without_autodiff().float().cast(DType::F32)
     }
@@ -664,15 +667,19 @@ where
 mod tests {
     use super::*;
     use crate::{
+        advantage_estimation::GAE,
         agents::{
             Agent,
+            a2c::{A2CAgent, A2CNetworkInfo, SeparateA2CNetwork},
             ppo::{PPOAgent, SeparatePPONetwork},
         },
-        advantage_estimation::GAE,
         distributions::CategoricalDistribution,
-        models::{MLP, probabilistic_model::ProbabilisticPolicyModel},
+        gym::VectorizedGymWrapper,
+        models::{MLP, ModelError, probabilistic_model::ProbabilisticPolicyModel},
         parameter_schedule::ConstantSchedule,
-        spaces::{BoxSpace, Discrete},
+        spaces::{BoxSpace, Discrete, Shape},
+        tensor_rank::TensorBatchTypes,
+        wrappers::state_test_support::{StateTestGym, assert_slot_round_trip},
     };
     use burn::{
         nn::Initializer,
@@ -711,6 +718,7 @@ mod tests {
         type ActionSpace = Discrete;
         type ObservationSpace = BoxSpace<2>;
 
+        /// Accepts Int actions `[num_envs, 1]` and returns Float observations `[num_envs, feat_dim]`.
         fn step(&mut self, _action: Tensor<2, Int>) -> Result<MultiGymStepInfo, Self::Error> {
             self.step_count += 1;
             let observations = Tensor::from_data(
@@ -1058,5 +1066,529 @@ mod tests {
         agent.learn(&mut rnd_env, 16).unwrap();
         assert!(rnd_env.last_intrinsic_rewards().is_some());
         assert!(rnd_env.last_predictor_loss().is_some());
+    }
+
+    #[test]
+    fn unseen_observation_receives_higher_intrinsic_reward_than_seen_observation() {
+        let device = Device::flex().autodiff();
+        let seen_obs = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let gym = ConstantObsMultiGym::new(seen_obs.clone(), 2, 0.0, device.clone());
+        let target = make_mlp(4, 8, &device, 0.5);
+        let predictor = make_mlp(4, 8, &device, 0.1);
+        let optimizer = AdamConfig::new().init();
+
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .target_network(target)
+            .predictor_network(predictor)
+            .optimizer(optimizer)
+            .learning_rate(1e-2)
+            .normalize_observations(false)
+            .normalize_intrinsic_rewards(false)
+            .build()
+            .unwrap();
+
+        let actions = Tensor::<2, Int>::zeros([2, 1], &device);
+        for _ in 0..40 {
+            wrapper.step(actions.clone()).unwrap();
+        }
+
+        wrapper.set_training(false);
+        let seen_reward = wrapper
+            .step(actions.clone())
+            .unwrap()
+            .rewards
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+
+        // Switch inner gym to a novel unseen observation.
+        wrapper.inner_mut().obs = vec![-2.5, 3.0, -1.5, 2.5, -2.5, 3.0, -1.5, 2.5];
+        let unseen_reward = wrapper
+            .step(actions)
+            .unwrap()
+            .rewards
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+
+        assert!(
+            unseen_reward > seen_reward * 2.0,
+            "expected unseen observation to have higher novelty bonus: seen={seen_reward}, unseen={unseen_reward}"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct U8FrameSpace;
+
+    impl TensorBatchTypes for U8FrameSpace {
+        type Kind = Int;
+        type Item = Tensor<3, Int>;
+        type Batch = Tensor<4, Int>;
+    }
+
+    impl ObservationSpace<4> for U8FrameSpace {
+        /// Checks U8 Int observations shaped `[batch_size, 4, 8, 8]`.
+        fn contains(&self, observations: &Tensor<4, Int>) -> bool {
+            observations.dims()[1..] == [4, 8, 8] && observations.dtype() == DType::U8
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![4, 8, 8])
+        }
+    }
+
+    struct U8FrameMultiGym {
+        device: Device,
+    }
+
+    impl MultiGym<(), 4, 2> for U8FrameMultiGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = U8FrameSpace;
+
+        /// Accepts Int actions `[2, 1]` and returns U8 Int frame observations `[2, 4, 8, 8]`.
+        fn step(
+            &mut self,
+            _action: Tensor<2, Int>,
+        ) -> Result<MultiGymStepInfo<(), Tensor<3, Int>>, Self::Error> {
+            let observations = Tensor::<4, Int>::full([2, 4, 8, 8], 128, (&self.device, DType::U8));
+            let rewards = Tensor::zeros([2, 1], &self.device);
+            Ok(MultiGymStepInfo {
+                observations,
+                rewards,
+                infos: vec![(), ()],
+                terminated: vec![false, false],
+                truncated: vec![false, false],
+                terminal_observations: vec![None, None],
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(2).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            U8FrameSpace
+        }
+
+        fn num_envs(&self) -> usize {
+            2
+        }
+
+        fn reset(&mut self) -> Result<Tensor<4, Int>, Self::Error> {
+            Ok(Tensor::<4, Int>::full(
+                [2, 4, 8, 8],
+                128,
+                (&self.device, DType::U8),
+            ))
+        }
+    }
+
+    #[derive(burn::module::Module, Debug)]
+    struct Flatten4dMlp {
+        mlp: MLP,
+    }
+
+    impl Forward<4, 2> for Flatten4dMlp {
+        type InputKind = Float;
+        type OutputKind = Float;
+        type Error = ModelError;
+
+        /// Flattens rank-4 Float inputs `[batch_size, 4, 8, 8]` and maps them to `[batch_size, output_size]`.
+        fn forward(&self, input: Tensor<4>) -> Result<Tensor<2>, Self::Error> {
+            let [batch, c, h, w] = input.dims();
+            self.mlp.forward(input.reshape([batch, c * h * w]))
+        }
+    }
+
+    #[test]
+    fn handles_4d_u8_int_observations_without_altering_agent_obs() {
+        let device = Device::flex().autodiff();
+        let gym = U8FrameMultiGym {
+            device: device.clone(),
+        };
+        let target = Flatten4dMlp {
+            mlp: make_mlp(4 * 8 * 8, 8, &device, 0.2),
+        };
+        let predictor = Flatten4dMlp {
+            mlp: make_mlp(4 * 8 * 8, 8, &device, 0.05),
+        };
+        let optimizer = AdamConfig::new().init();
+
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .target_network(target)
+            .predictor_network(predictor)
+            .optimizer(optimizer)
+            .build()
+            .unwrap();
+
+        let reset_obs = wrapper.reset().unwrap();
+        assert_eq!(reset_obs.dims(), [2, 4, 8, 8]);
+        assert_eq!(reset_obs.dtype(), DType::U8);
+
+        let step = wrapper
+            .step(Tensor::<2, Int>::zeros([2, 1], &device))
+            .unwrap();
+        assert_eq!(step.observations.dims(), [2, 4, 8, 8]);
+        assert_eq!(step.observations.dtype(), DType::U8);
+        let rewards = step.rewards.into_data().try_to_vec::<f32>().unwrap();
+        assert!(rewards.iter().all(|&r| r.is_finite() && r > 0.0));
+        assert!(wrapper.last_predictor_loss().is_some());
+    }
+
+    #[test]
+    fn episodic_vs_non_episodic_intrinsic_returns() {
+        let device = Device::flex().autodiff();
+        let target = make_mlp(4, 8, &device, 0.5);
+        let predictor = make_mlp(4, 8, &device, 0.1);
+        let build_wrapper = |non_episodic: bool| {
+            let mut gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 0.0, device.clone());
+            gym.terminal_obs = Some(vec![1.0; 4]);
+            RndMultiGymWrapper::builder()
+                .gym(gym)
+                .target_network(target.clone())
+                .predictor_network(predictor.clone())
+                .optimizer(AdamConfig::new().init())
+                .normalize_observations(false)
+                .normalize_intrinsic_rewards(true)
+                .non_episodic_intrinsic_returns(non_episodic)
+                .gamma_intrinsic(0.99)
+                .training(false)
+                .build()
+                .unwrap()
+        };
+
+        let mut non_episodic = build_wrapper(true);
+        let mut episodic = build_wrapper(false);
+        let actions = Tensor::<2, Int>::zeros([2, 1], &device);
+
+        // Step 1 initializes returns; step 2 sees terminated[0] == true.
+        non_episodic.step(actions.clone()).unwrap();
+        episodic.step(actions.clone()).unwrap();
+        non_episodic.step(actions.clone()).unwrap();
+        episodic.step(actions).unwrap();
+
+        let non_ep_ret = non_episodic
+            .discounted_intrinsic_returns
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let ep_ret = episodic
+            .discounted_intrinsic_returns
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
+        assert!(
+            ep_ret[0] < non_ep_ret[0],
+            "episodic mode should reset terminal slot return: ep={ep_ret:?}, non_ep={non_ep_ret:?}"
+        );
+        assert!(
+            (ep_ret[1] - non_ep_ret[1]).abs() < 1e-5,
+            "non-terminal slot should match: ep={ep_ret:?}, non_ep={non_ep_ret:?}"
+        );
+    }
+
+    #[test]
+    fn integrates_with_a2c_agent_without_modifying_a2c() {
+        let device = Device::flex().autodiff();
+        let gym = ConstantObsMultiGym::new(
+            vec![1.0, 0.5, -0.5, 0.25, -0.5, 1.0, 0.25, -0.75],
+            2,
+            0.0,
+            device.clone(),
+        );
+        let target = make_mlp(4, 8, &device, 0.4);
+        let predictor = make_mlp(4, 8, &device, 0.1);
+        let mut rnd_env = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .target_network(target)
+            .predictor_network(predictor)
+            .optimizer(AdamConfig::new().init())
+            .update_interval(2)
+            .build()
+            .unwrap();
+
+        let actor = MLP::builder()
+            .input_size(4)
+            .output_size(2)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![16])
+            .build()
+            .unwrap();
+        let critic = MLP::builder()
+            .input_size(4)
+            .output_size(1)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![16])
+            .build()
+            .unwrap();
+        let network = SeparateA2CNetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(actor, CategoricalDistribution))
+            .critic_network(critic)
+            .actor_optimizer(AdamConfig::new().init())
+            .critic_optimizer(AdamConfig::new().init())
+            .actor_learning_rate(1e-3)
+            .critic_learning_rate(1e-3)
+            .build()
+            .unwrap();
+
+        let mut agent = A2CAgent::builder()
+            .action_space(rnd_env.action_space())
+            .observation_space(rnd_env.observation_space())
+            .network_info(A2CNetworkInfo::separate(network))
+            .batch_size(4)
+            .training_horizon(16)
+            .build()
+            .unwrap();
+
+        agent.learn(&mut rnd_env, 16).unwrap();
+        assert!(rnd_env.last_intrinsic_rewards().is_some());
+        assert!(rnd_env.last_predictor_loss().is_some());
+    }
+
+    #[test]
+    fn preserves_perfect_state_and_legal_actions_forwarding() {
+        let device = Device::flex();
+        assert_slot_round_trip::<_, (), 2, 2>(
+            || {
+                let target = make_mlp(1, 4, &device, 0.3);
+                let predictor = make_mlp(1, 4, &device, 0.1);
+                RndMultiGymWrapper::builder()
+                    .gym(
+                        VectorizedGymWrapper::new(vec![
+                            StateTestGym::new(11),
+                            StateTestGym::new(22),
+                        ])
+                        .unwrap(),
+                    )
+                    .target_network(target)
+                    .predictor_network(predictor)
+                    .optimizer(AdamConfig::new().init())
+                    .intrinsic_coef(0.0)
+                    .training(false)
+                    .build()
+                    .unwrap()
+            },
+            Tensor::<2, Int>::zeros([2, 1], &device),
+            1,
+            1,
+            4,
+        );
+
+        let target = make_mlp(1, 4, &device, 0.3);
+        let predictor = make_mlp(1, 4, &device, 0.1);
+        let wrapper = RndMultiGymWrapper::<_, _, _, 2>::builder()
+            .gym(VectorizedGymWrapper::new(vec![StateTestGym::new(11)]).unwrap())
+            .target_network(target)
+            .predictor_network(predictor)
+            .optimizer(AdamConfig::new().init())
+            .build()
+            .unwrap();
+        assert_eq!(wrapper.legal_actions(0).unwrap(), vec![0, 1]);
+    }
+
+    /// Deterministic 1D sparse-reward chain: 0 reward everywhere except +1 at `length - 1`.
+    struct SparseChainMultiGym {
+        positions: Vec<usize>,
+        steps: Vec<usize>,
+        length: usize,
+        max_steps: usize,
+        max_position_reached: usize,
+        goals_reached: usize,
+        device: Device,
+    }
+
+    impl SparseChainMultiGym {
+        fn new(num_envs: usize, length: usize, max_steps: usize, device: Device) -> Self {
+            Self {
+                positions: vec![0; num_envs],
+                steps: vec![0; num_envs],
+                length,
+                max_steps,
+                max_position_reached: 0,
+                goals_reached: 0,
+                device,
+            }
+        }
+
+        fn encode_positions(&self) -> Tensor<2> {
+            let num_envs = self.positions.len();
+            let mut data = vec![0.0f32; num_envs * self.length];
+            for (env_idx, &pos) in self.positions.iter().enumerate() {
+                data[env_idx * self.length + pos] = 1.0;
+            }
+            Tensor::from_data(TensorData::new(data, [num_envs, self.length]), &self.device)
+        }
+
+        fn encode_single(&self, pos: usize) -> Tensor<1> {
+            let mut data = vec![0.0f32; self.length];
+            data[pos] = 1.0;
+            Tensor::from_data(TensorData::new(data, [self.length]), &self.device)
+        }
+    }
+
+    impl MultiGym<(), 2, 2> for SparseChainMultiGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = BoxSpace<2>;
+
+        /// Steps with Int actions `[num_envs, 1]` and returns one-hot Float observations `[num_envs, length]`.
+        fn step(&mut self, action: Tensor<2, Int>) -> Result<MultiGymStepInfo, Self::Error> {
+            let actions = action
+                .without_autodiff()
+                .into_data()
+                .try_to_vec::<i32>()
+                .unwrap();
+            let num_envs = self.positions.len();
+            let mut rewards = vec![0.0f32; num_envs];
+            let mut terminated = vec![false; num_envs];
+            let mut truncated = vec![false; num_envs];
+            let mut terminal_observations = vec![None; num_envs];
+
+            for i in 0..num_envs {
+                self.steps[i] += 1;
+                if actions[i] == 1 {
+                    self.positions[i] = (self.positions[i] + 1).min(self.length - 1);
+                } else {
+                    self.positions[i] = self.positions[i].saturating_sub(1);
+                }
+                self.max_position_reached = self.max_position_reached.max(self.positions[i]);
+
+                if self.positions[i] == self.length - 1 {
+                    rewards[i] = 1.0;
+                    terminated[i] = true;
+                    self.goals_reached += 1;
+                    terminal_observations[i] = Some(self.encode_single(self.positions[i]));
+                    self.positions[i] = 0;
+                    self.steps[i] = 0;
+                } else if self.steps[i] >= self.max_steps {
+                    truncated[i] = true;
+                    terminal_observations[i] = Some(self.encode_single(self.positions[i]));
+                    self.positions[i] = 0;
+                    self.steps[i] = 0;
+                }
+            }
+
+            Ok(MultiGymStepInfo {
+                observations: self.encode_positions(),
+                rewards: Tensor::from_data(TensorData::new(rewards, [num_envs, 1]), &self.device),
+                infos: vec![(); num_envs],
+                terminated,
+                truncated,
+                terminal_observations,
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(2).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            BoxSpace::new_unbounded([1, self.length], &self.device)
+        }
+
+        fn num_envs(&self) -> usize {
+            self.positions.len()
+        }
+
+        fn reset(&mut self) -> Result<Tensor<2>, Self::Error> {
+            self.positions.fill(0);
+            self.steps.fill(0);
+            Ok(self.encode_positions())
+        }
+    }
+
+    #[test]
+    fn sparse_chain_exploration_reaches_goal_with_ppo_and_rnd() {
+        let device = Device::flex().autodiff();
+        device.seed(42);
+        let chain_len = 12;
+        let gym = SparseChainMultiGym::new(4, chain_len, 30, device.clone());
+
+        let target = MLP::builder()
+            .input_size(chain_len)
+            .output_size(16)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![16])
+            .build()
+            .unwrap();
+        let predictor = MLP::builder()
+            .input_size(chain_len)
+            .output_size(16)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![32])
+            .build()
+            .unwrap();
+
+        let mut rnd_env = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .target_network(target)
+            .predictor_network(predictor)
+            .optimizer(AdamConfig::new().init())
+            .learning_rate(1e-3)
+            .extrinsic_coef(1.0)
+            .intrinsic_coef(1.0)
+            .update_interval(8)
+            .build()
+            .unwrap();
+
+        let actor = MLP::builder()
+            .input_size(chain_len)
+            .output_size(2)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![32])
+            .build()
+            .unwrap();
+        let critic = MLP::builder()
+            .input_size(chain_len)
+            .output_size(1)
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![32])
+            .build()
+            .unwrap();
+        let ppo_network = SeparatePPONetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(actor, CategoricalDistribution))
+            .critic_network(critic)
+            .actor_optimizer(AdamConfig::new().init())
+            .critic_optimizer(AdamConfig::new().init())
+            .actor_learning_rate(3e-3)
+            .critic_learning_rate(3e-3)
+            .build()
+            .unwrap();
+
+        let mut agent = PPOAgent::builder()
+            .action_space(rnd_env.action_space())
+            .observation_space(rnd_env.observation_space())
+            .network_info(ppo_network)
+            .batch_size(64)
+            .mini_batch_size(32)
+            .num_epochs(4)
+            .gamma(0.99)
+            .ent_coef(0.01)
+            .clip_range(ConstantSchedule::new(0.2))
+            .advantage_estimator(GAE::new(0.95).unwrap())
+            .training_horizon(1024)
+            .build()
+            .unwrap();
+
+        agent.learn(&mut rnd_env, 1024).unwrap();
+        assert_eq!(
+            rnd_env.inner().max_position_reached,
+            chain_len - 1,
+            "expected PPO+RND to explore the full sparse chain"
+        );
+        assert!(
+            rnd_env.inner().goals_reached > 0,
+            "expected PPO+RND to reach the sparse goal at least once"
+        );
     }
 }
