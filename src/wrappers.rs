@@ -428,6 +428,7 @@ pub mod info;
 pub mod normalize;
 pub mod observation;
 pub mod reward;
+pub mod rnd;
 pub mod time_limit;
 
 #[cfg(test)]
@@ -449,6 +450,7 @@ pub use observation::{
     LegalActionMaskGymError, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
 };
 pub use reward::{ClipRewardGym, ClipRewardGymError};
+pub use rnd::{RndMultiGymConfigurationError, RndMultiGymError, RndMultiGymWrapper};
 pub use time_limit::{TimeLimitGym, TimeLimitGymConfigurationError};
 
 #[cfg(test)]

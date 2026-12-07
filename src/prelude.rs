@@ -79,6 +79,7 @@ pub use crate::wrappers::{
     NormalizeObservationGymConfigurationError, NormalizeObservationGymError,
     NormalizeObservationGymState, NormalizeRewardGym, NormalizeRewardGymConfigurationError,
     NormalizeRewardGymState, OutputMapMultiGymWrapper, RawRewardInfo, RecordEpisodeStatisticsGym,
-    RecordRawRewardGym, RunningMeanStd, RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym,
+    RecordRawRewardGym, RndMultiGymConfigurationError, RndMultiGymError, RndMultiGymWrapper,
+    RunningMeanStd, RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym,
     TimeLimitGymConfigurationError,
 };
